@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -92,7 +93,7 @@ func configInit() {
 	flags.StringVar(&opts.historyComment, "history-comment", "", "set a `comment` for the history of the target image")
 	flags.StringVar(&opts.hostname, "hostname", "", "set a host`name` for containers based on image")
 	flags.StringArrayVarP(&opts.label, "label", "l", []string{}, "add image configuration `label` e.g. label=value")
-	flags.StringSliceVar(&opts.onbuild, "onbuild", []string{}, "add onbuild command to be run on images based on this image. Only supported on 'docker' formatted images")
+	flags.StringArrayVar(&opts.onbuild, "onbuild", []string{}, "add onbuild command to be run on images based on this image. Only supported on 'docker' formatted images")
 	flags.StringVar(&opts.os, "os", "", "set `operating system` of the target image")
 	flags.StringArrayVar(&opts.osfeature, "os-feature", []string{}, "set required OS `feature` for the target image")
 	flags.StringVar(&opts.osversion, "os-version", "", "set required OS `version` for the target image")
@@ -361,8 +362,17 @@ func updateConfig(builder *buildah.Builder, c *cobra.Command, iopts configResult
 	return nil
 }
 
+var healthcheckFlagNames = []string{
+	"healthcheck",
+	"healthcheck-interval",
+	"healthcheck-start-interval",
+	"healthcheck-retries",
+	"healthcheck-start-period",
+	"healthcheck-timeout",
+}
+
 func updateHealthcheck(builder *buildah.Builder, c *cobra.Command, iopts configResults) error {
-	if c.Flag("healthcheck").Changed || c.Flag("healthcheck-interval").Changed || c.Flag("healthcheck-retries").Changed || c.Flag("healthcheck-start-period").Changed || c.Flag("healthcheck-timeout").Changed {
+	if slices.ContainsFunc(healthcheckFlagNames, c.Flags().Changed) {
 		healthcheck := builder.Healthcheck()
 		args := ""
 		if healthcheck == nil {

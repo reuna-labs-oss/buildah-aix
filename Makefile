@@ -52,7 +52,7 @@ ifeq ($(BUILDDEBUG), 1)
 endif
 
 # Managed by renovate.
-export GOLANGCI_LINT_VERSION := 2.15.0
+export GOLANGCI_LINT_VERSION := 2.16.0
 
 #   make all BUILDDEBUG=1
 #     Note: Uses the -N -l go compiler options to disable compiler optimizations
@@ -225,6 +225,7 @@ vendor:
 	$(GO) mod vendor
 	$(GO) mod verify
 	if test -n "$(strip $(shell $(GO) env GOTOOLCHAIN))"; then go mod edit -toolchain none ; fi
+	./hack/container-libs-module-check.sh
 
 .PHONY: lint
 lint: install.golangci-lint internal/mkcw/embed/entrypoint_amd64.gz

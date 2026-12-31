@@ -4263,7 +4263,7 @@ EOF
 @test "bud with --cpu-shares flag, no argument" {
   target=bud-flag
   run_buildah 125 build --cpu-shares $WITH_POLICY_JSON -t ${target} -f $BUDFILES/from-scratch/Containerfile $BUDFILES/from-scratch
-  expect_output --substring "invalid argument .* invalid syntax"
+  expect_output --substring "invalid argument .* must be a non-negative integer"
 }
 
 @test "bud with --cpu-shares flag, invalid argument" {
@@ -4281,7 +4281,7 @@ EOF
 @test "bud with --cpu-shares short flag (-c), no argument" {
   target=bud-flag
   run_buildah 125 build -c $WITH_POLICY_JSON -t ${target} -f $BUDFILES/from-scratch/Containerfile $BUDFILES/from-scratch
-  expect_output --substring "invalid argument .* invalid syntax"
+  expect_output --substring "invalid argument .* must be a non-negative integer"
 }
 
 @test "bud with --cpu-shares short flag (-c), invalid argument" {
@@ -6456,6 +6456,78 @@ _EOF
   expect_output --substring "Using cache"
   # image id should be same as the most recently built image which already exists in cache.
   cmp ${TEST_SCRATCH_DIR}/image1.txt ${TEST_SCRATCH_DIR}/image2.txt
+}
+
+@test "cached build honors TMPDIR when tagging an image" {
+  local contextdir="${TEST_SCRATCH_DIR}/context"
+  local tmpdir
+  local image="img-$(safename)"
+  local build_script="${TEST_SCRATCH_DIR}/build-with-readonly-var-tmp.sh"
+
+  tmpdir=$(mktemp -d /tmp/buildah-tmpdir.XXXXXX)
+  mkdir -p "$contextdir"
+
+  cat > "${contextdir}/Containerfile" << _EOF
+FROM scratch
+COPY marker /marker
+_EOF
+  echo marker > "${contextdir}/marker"
+
+  cat > "$build_script" <<'EOF'
+set -eu
+
+tmpdir=$1
+buildah_binary=$2
+registry_opts=$3
+storage_driver=$4
+contextdir=$5
+image=$6
+
+# Make /var/tmp read-only within this private mount namespace.
+mount --make-rprivate /
+mount --bind /var/tmp /var/tmp
+mount -o remount,bind,ro /var/tmp
+
+# Verify that /var/tmp really is read-only.
+probe="/var/tmp/buildah-tmpdir-readonly-probe-${image}-$$"
+if touch "$probe" 2>/dev/null; then
+  rm -f "$probe"
+  echo "/var/tmp is still writable" >&2
+  exit 1
+fi
+
+export TMPDIR="$tmpdir"
+
+storage_opts=(--root "$tmpdir/root" --runroot "$tmpdir/runroot" --storage-driver "$storage_driver")
+
+"$buildah_binary" $registry_opts "${storage_opts[@]}" \
+  build --layers=true -t "${image}:fresh" "$contextdir"
+
+"$buildah_binary" $registry_opts "${storage_opts[@]}" \
+  build --layers=true -t "${image}:cached" "$contextdir"
+
+# Verify that the cached tag was actually created.
+"$buildah_binary" $registry_opts "${storage_opts[@]}" \
+  inspect "${image}:cached" >/dev/null
+EOF
+
+  if is_rootless; then
+    run_buildah unshare bash "$build_script" \
+      "$tmpdir" "$BUILDAH_BINARY" "$BUILDAH_REGISTRY_OPTS" \
+      "$STORAGE_DRIVER" "$contextdir" "$image"
+  else
+    run env \
+      CONTAINERS_CONF="${CONTAINERS_CONF:-${TEST_SOURCES}/containers.conf}" \
+      timeout --foreground --kill=10 "$BUILDAH_TIMEOUT" \
+      unshare -m bash "$build_script" \
+      "$tmpdir" "$BUILDAH_BINARY" "$BUILDAH_REGISTRY_OPTS" \
+      "$STORAGE_DRIVER" "$contextdir" "$image"
+  fi
+
+  rm -rf "$tmpdir"
+
+  assert "$status" -eq 0 "both builds should succeed with /var/tmp read-only"
+  assert "$output" =~ "Using cache" "the second build should use the cache"
 }
 
 @test "build verify cache behaviour with --cache-ttl=0s" {
@@ -8832,6 +8904,99 @@ _EOF
   run_buildah build $WITH_POLICY_JSON ${contextdir}
 }
 
+# https://github.com/podman-container-tools/buildah/issues/6861
+# https://github.com/podman-container-tools/buildah/pull/6885
+@test "bud -f rejects symlinked Dockerfile escaping context" {
+  _prefetch alpine
+
+  local contextdir=${TEST_SCRATCH_DIR}/context
+  mkdir -p ${contextdir}
+  cat > ${TEST_SCRATCH_DIR}/secret << _EOF
+FROM alpine
+RUN echo SECRETHOSTCONTENT
+_EOF
+  ln -s ../secret ${contextdir}/Dockerfile
+
+  run_buildah 125 build $WITH_POLICY_JSON -f ${contextdir}/Dockerfile ${contextdir}
+  expect_output --substring "context/secret: no such file or directory"
+  assert "$output" !~ "SECRETHOSTCONTENT"
+}
+
+# https://github.com/podman-container-tools/buildah/pull/6885
+# Reproduces the bypass reported by Honny1: context accessed via symlink
+@test "bud -f rejects symlink escape via symlinked context directory" {
+  _prefetch alpine
+
+  local realdir=${TEST_SCRATCH_DIR}/real
+  local linkdir=${TEST_SCRATCH_DIR}/link
+  mkdir -p ${realdir}
+  cat > ${TEST_SCRATCH_DIR}/secret << _EOF
+FROM alpine
+RUN echo SECRETHOSTCONTENT
+_EOF
+  ln -s ../secret ${realdir}/Dockerfile
+  ln -s ${realdir} ${linkdir}
+
+  run_buildah 125 build $WITH_POLICY_JSON -f ${linkdir}/Dockerfile ${realdir}
+  expect_output --substring "real/secret: no such file or directory"
+  assert "$output" !~ "SECRETHOSTCONTENT"
+
+  pushd ${linkdir}
+  run_buildah 125 build $WITH_POLICY_JSON -f Dockerfile .
+  popd
+  expect_output --substring "real/secret: no such file or directory"
+  assert "$output" !~ "SECRETHOSTCONTENT"
+}
+
+# https://github.com/podman-container-tools/buildah/pull/6885
+# External -f path is read as a host path (Docker/man-page behavior).
+# RESOLVE_IN_ROOT is only applied when -f is under the context.
+@test "bud -f with external containerfile reads host path" {
+  _prefetch alpine
+
+  local contextdir=${TEST_SCRATCH_DIR}/context
+  mkdir -p ${contextdir}
+  cat > ${TEST_SCRATCH_DIR}/External.Dockerfile << _EOF
+FROM alpine
+RUN echo external-f-works
+_EOF
+
+  run_buildah build $WITH_POLICY_JSON -f ${TEST_SCRATCH_DIR}/External.Dockerfile ${contextdir}
+  assert "$output" =~ "external-f-works"
+}
+
+# https://github.com/podman-container-tools/buildah/pull/6885
+@test "bud -f accepts containerfile within context" {
+  _prefetch alpine
+
+  local contextdir=${TEST_SCRATCH_DIR}/context
+  mkdir -p ${contextdir}/subdir
+  cat > ${contextdir}/subdir/Containerfile.real << _EOF
+FROM alpine
+RUN echo explicit-f-within-context-works
+_EOF
+
+  run_buildah build $WITH_POLICY_JSON -f ${contextdir}/subdir/Containerfile.real ${contextdir}
+  assert "$output" =~ "explicit-f-within-context-works"
+}
+
+# https://github.com/podman-container-tools/buildah/pull/6885
+@test "bud -f Containerfile.in symlinked to Containerfile preprocesses" {
+  _prefetch alpine
+
+  local contextdir=${TEST_SCRATCH_DIR}/context
+  mkdir -p ${contextdir}
+  cat > ${contextdir}/Containerfile << _EOF
+FROM alpine
+#define GREETING preprocessed-symlink-works
+RUN echo GREETING
+_EOF
+  ln -s Containerfile ${contextdir}/Containerfile.in
+
+  run_buildah build $WITH_POLICY_JSON -f ${contextdir}/Containerfile.in ${contextdir}
+  assert "$output" =~ "preprocessed-symlink-works"
+}
+
 @test "build-validates-bind-bind-propagation" {
   _prefetch alpine
 
@@ -8911,13 +9076,15 @@ EOF
   base=busybox
   _prefetch $base
   run_buildah build bud/masks
-  expect_output --substring "masked" "Everything should be masked"
+  expect_output --substring "all_masked" "Everything should be masked"
   run_buildah build --security-opt unmask=all bud/masks
-  expect_output --substring "unmasked" "Everything should be masked"
+  expect_output --substring "some_unmasked" "Something should be unmasked"
   run_buildah build --security-opt unmask=/proc/* bud/masks
-  expect_output --substring "unmasked" "Everything should be masked"
+  expect_output --substring "some_unmasked" "Something should be unmasked"
   run_buildah build --security-opt unmask=/proc/acpi bud/masks
-  expect_output --substring "unmasked" "Everything should be masked"
+  expect_output --substring "some_unmasked" "Something should be unmasked"
+  run_buildah build --security-opt unmask=/proc/irq bud/masks
+  expect_output --substring "some_unmasked" "Something should be unmasked"
 }
 
 @test "build-mounts-build-context-rw" {
@@ -9849,6 +10016,38 @@ _EOF
   SOURCE_DATE_EPOCH=3456 run_buildah build --no-cache --layers --rewrite-timestamp -t test-mount-ownership ${contextdir}
 }
 
+# https://github.com/podman-container-tools/buildah/issues/6503
+@test "bud --layers should preserve the mode of /tmp with RUN --mount under /tmp" {
+  _prefetch ubuntu
+  local contextdir=${TEST_SCRATCH_DIR}/context
+  mkdir -p ${contextdir}
+
+  cat > ${contextdir}/Containerfile << '_EOF'
+FROM ubuntu
+RUN mkdir -p /tmp/a/
+RUN --mount=type=bind,source=.,target=/tmp/b/ touch /tmp/a/example.txt
+RUN test "$(stat -c '%a' /tmp)" = "1777"
+_EOF
+
+  run_buildah build --no-cache --layers -t test-mount-tmp-mode ${contextdir}
+}
+
+# https://github.com/podman-container-tools/buildah/issues/6503#issuecomment-3530136887
+@test "bud --layers should preserve the mode of /tmp with RUN --mount under /tmp when /tmp is modified" {
+  _prefetch ubuntu
+  local contextdir=${TEST_SCRATCH_DIR}/context
+  mkdir -p ${contextdir}
+
+  cat > ${contextdir}/Containerfile << '_EOF'
+FROM ubuntu
+RUN mkdir -p /tmp/a/
+RUN --mount=type=bind,source=.,target=/tmp/b/ touch /tmp/example.txt
+RUN test "$(stat -c '%a' /tmp)" = "1777"
+_EOF
+
+  run_buildah build --no-cache --layers -t test-mount-tmp-mode-modified ${contextdir}
+}
+
 @test "bud COPY one file to ..../. creates the destination directory" {
   _prefetch busybox
   local contextdir=${TEST_SCRATCH_DIR}/context
@@ -10115,8 +10314,8 @@ _EOF
   local contextdir=${TEST_SCRATCH_DIR}/context
   mkdir -p "${contextdir}"
   copy containers-storage:busybox oci-archive:"${contextdir}"/busybox.ociarchive
-  # Re-import it so we have it in OCI format and not v2s2 so we can compare
-  # image IDs later on.
+  # Re-import it so we have it in OCI format and not v2s2, so the config
+  # encoding compared below is the same on both sides.
   copy oci-archive:"${contextdir}"/busybox.ociarchive containers-storage:busybox-oci
   cat > "${contextdir}"/Containerfile << 'EOF'
 ARG TESTARG=builder
@@ -10127,12 +10326,18 @@ RUN --mount=type=bind,target=/src,rw cp /src/busybox.ociarchive /src/out.ociarch
 FROM --after=${TESTARG} oci-archive:out.ociarchive
 EOF
   run_buildah build $WITH_POLICY_JSON --jobs=4 -t test-after "${contextdir}"
-  # Verify the final image is identical to the OCI-converted busybox
-  run_buildah inspect --format '{{.FromImageID}}' busybox-oci
-  local busybox_id="$output"
-  run_buildah inspect --format '{{.FromImageID}}' test-after
-  local test_after_id="$output"
-  assert "$busybox_id" == "$test_after_id"
+  # Verify the final image is identical to the OCI-converted busybox.
+  # Compare the config digests rather than the image IDs: the ID is an
+  # implementation detail of the storage backend, while for simple images
+  # like this one, the config uniquely identifies the image.  Note that this
+  # is not a general replacement for the image ID: partially-pulled images can
+  # share a config digest with other images.
+  run_buildah inspect --type=image --format '{{.Manifest}}' busybox-oci
+  local busybox_config_digest
+  busybox_config_digest=$(jq -r .config.digest <<<"$output")
+  run_buildah inspect --type=image --format '{{.Manifest}}' test-after
+  assert "$(jq -r .config.digest <<<"$output")" = "$busybox_config_digest" \
+         "final image has the same config digest as the OCI-converted busybox"
 }
 
 @test "bud with FROM --after and COPY --from" {
@@ -11452,7 +11657,7 @@ _EOF
     run_buildah build --layers $WITH_POLICY_JSON -t link-from-rel2 $contextdir
     expect_output --substring "COPY --from=builder --link /src/testfile.txt ./
 --> Using cache"
-expect_output --substring "RUN cat /app/testfile.txt
+    expect_output --substring "RUN cat /app/testfile.txt
 --> Using cache"
 }
 
@@ -11716,4 +11921,40 @@ RUN test ! -f /tmp/archive.tar.gz
 _EOF
 
   run_buildah build --network=none $WITH_POLICY_JSON -t test-unpack-no-slash $contextdir
+}
+
+@test "bud --from with absolute path to local transport" {
+  _prefetch busybox
+
+  local buildcontext=${TEST_SCRATCH_DIR}/buildcontext
+  mkdir -p ${buildcontext}
+
+  # Create images outside build context using all local transports
+  local imgdir=${TEST_SCRATCH_DIR}/images
+  mkdir -p ${imgdir}
+
+  run_buildah push $WITH_POLICY_JSON busybox oci-archive:${imgdir}/test.ociarchive
+  run_buildah push $WITH_POLICY_JSON busybox docker-archive:${imgdir}/test.dockerarchive
+  run_buildah push $WITH_POLICY_JSON busybox oci:${imgdir}/test-oci
+  run_buildah push $WITH_POLICY_JSON busybox dir:${imgdir}/test-dir
+
+  # Multi-stage Containerfile: --from should only override the first FROM.
+  # The second stage must still resolve "busybox" normally, proving that
+  # allowAbsolutePaths does not leak to later stages.
+  cat > ${buildcontext}/Containerfile << _EOF
+FROM placeholder-to-be-overridden AS stage0
+RUN echo stage0 > /stage.txt
+FROM busybox AS stage1
+COPY --from=stage0 /stage.txt /from-stage0.txt
+RUN cat /from-stage0.txt
+_EOF
+
+  for transport in \
+    "oci-archive:${imgdir}/test.ociarchive" \
+    "docker-archive:${imgdir}/test.dockerarchive" \
+    "oci:${imgdir}/test-oci" \
+    "dir:${imgdir}/test-dir" ; do
+    run_buildah build $WITH_POLICY_JSON --from "$transport" ${buildcontext}
+    expect_output --substring "FROM busybox AS stage1"
+  done
 }

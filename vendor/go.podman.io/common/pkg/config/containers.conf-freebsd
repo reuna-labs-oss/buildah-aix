@@ -428,6 +428,12 @@ default_sysctls = [
 #
 #healthcheck_events = true
 
+# When enabled, healthcheck events are emitted only when the health status
+# changes instead of for every healthcheck run. This setting only applies when
+# healthcheck_events is true. The default is false.
+#
+#healthcheck_events_on_change = false
+
 # A is a list of directories which are used to search for helper binaries.
 #
 #helper_binaries_dir = [
@@ -536,7 +542,7 @@ default_sysctls = [
 
 # List of the OCI runtimes that supports running containers without cgroups.
 #
-#runtime_supports_nocgroups = ["crun", "krun"]
+#runtime_supports_nocgroup = ["crun", "krun"]
 
 # Default location for storing temporary container image content. Can be overridden with the TMPDIR environment
 # variable. If you specify "storage", then the location of the
