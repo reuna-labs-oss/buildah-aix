@@ -1,4 +1,4 @@
-//go:build linux || freebsd || openbsd || darwin
+//go:build linux || freebsd || openbsd || darwin || aix
 
 package mountinfo
 
