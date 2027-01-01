@@ -17,10 +17,6 @@
 %define sequoia 1
 %endif
 
-%if %{defined rhel}
-%define fips 1
-%endif
-
 %global git0 https://github.com/containers/%{name}
 
 Name: buildah
@@ -138,10 +134,6 @@ export BUILDTAGS="seccomp $(hack/systemd_tag.sh) $(hack/libsubid_tag.sh) libsqli
 export BUILDTAGS+=" exclude_graphdriver_btrfs"
 %endif
 
-%if %{defined fips}
-export BUILDTAGS+=" libtrust_openssl"
-%endif
-
 %if %{defined sequoia}
 export BUILDTAGS+=" containers_image_sequoia"
 %endif
@@ -177,7 +169,8 @@ cp bin/wait %{buildroot}/%{_bindir}/%{name}-wait
 cp bin/grpcnoop %{buildroot}/%{_bindir}/%{name}-grpcnoop
 cp bin/pipeloop %{buildroot}/%{_bindir}/%{name}-pipeloop
 
-rm %{buildroot}%{_datadir}/%{name}/test/system/tools/build/*
+# The system tests do not use the documentation and lint tools.
+rm -rf %{buildroot}%{_datadir}/%{name}/test/system/tools
 
 #define license tag if not already defined
 %{!?_licensedir:%global license %doc}

@@ -15,5 +15,7 @@ func assertCtimeMatches(t *testing.T, fi1, fi2 os.FileInfo) {
 	t.Helper()
 	st1 := fi1.Sys().(*syscall.Stat_t)
 	st2 := fi2.Sys().(*syscall.Stat_t)
-	assert.Equal(t, st1.Ctim, st2.Ctim)
+	// Don't compare the structures, which have padding with random contents.
+	assert.Equal(t, st1.Ctim.Sec, st2.Ctim.Sec)
+	assert.Equal(t, st1.Ctim.Nsec, st2.Ctim.Nsec)
 }

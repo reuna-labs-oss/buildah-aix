@@ -30,11 +30,11 @@ import (
 	"go.podman.io/buildah/internal"
 	"go.podman.io/buildah/internal/httpclient"
 	"go.podman.io/buildah/internal/metadata"
-	"go.podman.io/buildah/internal/output"
 	"go.podman.io/buildah/internal/sanitize"
 	"go.podman.io/buildah/internal/tmpdir"
 	"go.podman.io/buildah/internal/urlsource"
 	internalUtil "go.podman.io/buildah/internal/util"
+	"go.podman.io/buildah/pkg/buildoutput"
 	"go.podman.io/buildah/pkg/parse"
 	"go.podman.io/buildah/pkg/rusage"
 	"go.podman.io/buildah/pkg/sourcepolicy"
@@ -1023,7 +1023,7 @@ func (s *stageExecutor) UnrecognizedInstruction(step *imagebuilder.Step) error {
 // copy of the original image, under "tmpdir", which contains no symbolic
 // links, and return either the original image reference or a reference to a
 // sanitized copy which should be used instead.
-func (s *stageExecutor) sanitizeFrom(from, tmpdir string) (newFrom string, err error) {
+func (s *stageExecutor) sanitizeFrom(from, tmpdir string, allowAbsolutePaths bool) (newFrom string, err error) {
 	transportName, restOfImageName, maybeHasTransportName := strings.Cut(from, ":")
 	if !maybeHasTransportName || transports.Get(transportName) == nil {
 		if _, err = reference.ParseNormalizedNamed(from); err == nil {
@@ -1037,7 +1037,7 @@ func (s *stageExecutor) sanitizeFrom(from, tmpdir string) (newFrom string, err e
 		return "", fmt.Errorf("parsing image name %q: %w", from, err)
 	}
 	// TODO: drop this part and just return an error... someday
-	return sanitize.ImageName(s.executor.store, transportName, restOfImageName, s.executor.contextDir, tmpdir)
+	return sanitize.ImageName(s.executor.store, transportName, restOfImageName, s.executor.contextDir, tmpdir, allowAbsolutePaths)
 }
 
 // prepare creates a working container based on the specified image, or if one
@@ -1108,7 +1108,8 @@ func (s *stageExecutor) prepare(ctx context.Context, from string, initializeIBCo
 		}
 	}
 
-	sanitizedFrom, err := s.sanitizeFrom(from, tmpdir.GetTempDir())
+	allowAbsolutePaths := s.executor.fromOverrideApplied && s.index == 0
+	sanitizedFrom, err := s.sanitizeFrom(from, tmpdir.GetTempDir(), allowAbsolutePaths)
 	if err != nil {
 		return nil, fmt.Errorf("invalid base image specification %q: %w", from, err)
 	}
@@ -1501,11 +1502,11 @@ func (s *stageExecutor) execute(ctx context.Context, base string) (imgID string,
 	}
 
 	// Parse and populate buildOutputOption if needed
-	var buildOutputOptions []output.BuildOutputOption
+	var buildOutputOptions []buildoutput.Option
 	if lastStage && len(s.executor.buildOutputs) > 0 {
 		for _, buildOutput := range s.executor.buildOutputs {
 			logrus.Debugf("generating custom build output with options %q", buildOutput)
-			buildOutputOption, err := output.GetBuildOutput(buildOutput)
+			buildOutputOption, err := buildoutput.GetBuildOutput(buildOutput)
 			if err != nil {
 				return "", nil, false, fmt.Errorf("failed to parse build output %q: %w", buildOutput, err)
 			}
@@ -2430,6 +2431,8 @@ func (s *stageExecutor) tagExistingImage(ctx context.Context, cacheID, output st
 		options := cp.Options{
 			RemoveSignatures:     true, // more like "ignore signatures", since they don't get removed when src and dest are the same image
 			DestinationTimestamp: destinationTimestamp,
+			SourceCtx:            s.systemContext,
+			DestinationCtx:       s.systemContext,
 		}
 		// Make sure we have the manifest and its type before continuing.
 		manifestBytes, err = cp.Image(ctx, policyContext, dest, src, &options)
@@ -2934,7 +2937,7 @@ func (s *stageExecutor) commit(ctx context.Context, createdBy string, emptyLayer
 	return results.ImageID, results, nil
 }
 
-func (s *stageExecutor) generateBuildOutput(ctx context.Context, buildOutputOpts output.BuildOutputOption) error {
+func (s *stageExecutor) generateBuildOutput(ctx context.Context, buildOutputOpts buildoutput.Option) error {
 	forceTimestamp := s.executor.timestamp
 	if s.executor.sourceDateEpoch != nil {
 		forceTimestamp = s.executor.sourceDateEpoch

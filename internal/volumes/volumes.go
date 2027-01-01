@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,6 +79,28 @@ func mountIsReadWrite(m specs.Mount) bool {
 		}
 	}
 	return rw
+}
+
+// needsOverlay returns true if writes to the mount have to be kept away from its
+// source.
+func needsOverlay(m specs.Mount, fromImage bool) bool {
+	if runtime.GOOS == "aix" {
+		// There is no overlay filesystem, but a read-only mount doesn't
+		// let anything through to an image, either.
+		return mountIsReadWrite(m)
+	}
+	return fromImage || mountIsReadWrite(m)
+}
+
+// removeIntermediateMount cleans up what bindFromChroot() returned.
+func removeIntermediateMount(mnt string) {
+	if err := mount.Unmount(mnt); err != nil {
+		logrus.Debugf("unmounting %q: %v", mnt, err)
+		return
+	}
+	if err := os.Remove(mnt); err != nil {
+		logrus.Debugf("removing mountpoint %q: %v", mnt, err)
+	}
 }
 
 func convertToOverlay(m specs.Mount, store storage.Store, mountLabel, tmpDir string, uid, gid int) (specs.Mount, string, error) {
@@ -342,12 +365,18 @@ func GetBindMount(ctx context.Context, sys *types.SystemContext, args []string, 
 			}
 			logrus.Debugf("bind-mounted %q under %q to %q", rel, contextDir, mnt)
 			intermediateMount = mnt
+			// unmount it if we don't end up returning successfully
+			defer func() {
+				if !succeeded {
+					removeIntermediateMount(mnt)
+				}
+			}()
 			newMount.Source = intermediateMount
 		}
 	}
 
 	overlayDir := ""
-	if !skipOverlay && (mountedImage != "" || mountIsReadWrite(newMount)) {
+	if !skipOverlay && needsOverlay(newMount, mountedImage != "") {
 		if newMount, overlayDir, err = convertToOverlay(newMount, store, mountLabel, tmpDir, 0, 0); err != nil {
 			return newMount, "", "", "", err
 		}
@@ -670,12 +699,18 @@ func GetCacheMount(ctx context.Context, sys *types.SystemContext, args []string,
 			}
 			logrus.Debugf("bind-mounted %q under %q to %q", rel, thisCacheRoot, mnt)
 			intermediateMount = mnt
+			// unmount it if we don't end up returning successfully
+			defer func() {
+				if !succeeded {
+					removeIntermediateMount(mnt)
+				}
+			}()
 			newMount.Source = intermediateMount
 		}
 	}
 
 	overlayDir := ""
-	if needToOverlay {
+	if needToOverlay && needsOverlay(newMount, true) {
 		if newMount, overlayDir, err = convertToOverlay(newMount, store, mountLabel, tmpDir, 0, 0); err != nil {
 			return newMount, "", "", "", nil, err
 		}

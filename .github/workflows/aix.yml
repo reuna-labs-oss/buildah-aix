@@ -1,0 +1,53 @@
+# Checks of the AIX port that need neither AIX nor special runners.
+name: "aix"
+
+on:
+  push:
+    branches:
+      - main
+      - release-*
+  pull_request:
+    branches:
+      - main
+      - release-*
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  aix:
+    name: aix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: 0
+      GOFLAGS: -tags=containers_image_openpgp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true # zizmor: ignore[cache-poisoning] not used for release builds
+
+      - name: Check that vendor/ is upstream's plus hack/aix/vendor.patch
+        run: ./hack/aix/vendor.sh check
+
+      - name: Build for AIX
+        run: make bin/buildah.aix.ppc64
+
+      - name: Vet for AIX, tests included
+        run: |
+          GOOS=aix GOARCH=ppc64 go vet . ./bind/... ./chroot/... ./cmd/... ./copier/... ./define/... \
+            ./imagebuildah/... ./internal/namefs/... ./internal/volumes/... ./pkg/... ./util/...
+
+      - name: Test what the port changed and what is testable elsewhere
+        run: |
+          go test -exec sudo ./copier/... ./internal/volumes/...
+          go test ./internal/namefs/... ./pkg/parse/... ./pkg/util/... \
+            ./vendor/github.com/moby/sys/mountinfo ./vendor/go.podman.io/image/v5/oci/layout

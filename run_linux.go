@@ -348,7 +348,7 @@ func (b *Builder) RunContext(ctx context.Context, command []string, options RunO
 	}
 
 	setupMaskedPaths(g, b.CommonBuildOpts)
-	setupReadOnlyPaths(g)
+	setupReadOnlyPaths(g, b.CommonBuildOpts)
 
 	setupTerminal(g, options.Terminal, options.TerminalSize)
 
@@ -647,13 +647,12 @@ func (b *Builder) setupOCIHooks(ctx context.Context, config *specs.Spec, hasVolu
 			return nil, err
 		}
 	}
-
-	hookErr, err := hooksExec.RuntimeConfigFilter(ctx, allHooks["precreate"], config, hooksExec.DefaultPostKillTimeout) //nolint:staticcheck
+	err := hooksExec.RuntimeConfigFilterWithOptions(ctx, hooksExec.RuntimeConfigFilterOptions{
+		Hooks:           allHooks["precreate"],
+		Config:          config,
+		PostKillTimeout: hooksExec.DefaultPostKillTimeout,
+	})
 	if err != nil {
-		logrus.Warnf("Container: precreate hook: %v", err)
-		if hookErr != nil && hookErr != err {
-			logrus.Debugf("container: precreate hook (hook error): %v", hookErr)
-		}
 		return nil, err
 	}
 	return allHooks, nil
@@ -1255,8 +1254,22 @@ nextMaskedPath:
 	}
 }
 
-func setupReadOnlyPaths(g *generate.Generator) {
+func setupReadOnlyPaths(g *generate.Generator, opts *define.CommonBuildOptions) {
+	if slices.Contains(opts.Unmasks, "all") {
+		return
+	}
+nextReadonlyPath:
 	for _, rp := range config.DefaultReadOnlyPaths {
+		for _, unmask := range opts.Unmasks {
+			match, err := filepath.Match(unmask, rp)
+			if err != nil {
+				logrus.Warnf("Invalid unmask pattern %q: %v", unmask, err)
+				continue
+			}
+			if match {
+				continue nextReadonlyPath
+			}
+		}
 		g.AddLinuxReadonlyPaths(rp)
 	}
 }

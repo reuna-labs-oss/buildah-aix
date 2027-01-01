@@ -537,6 +537,9 @@ func DefaultIsolation() string {
 	if isolation != "" {
 		return isolation
 	}
+	if runtime.GOOS == "aix" {
+		return "chroot"
+	}
 	if unshare.IsRootless() {
 		return "rootless"
 	}

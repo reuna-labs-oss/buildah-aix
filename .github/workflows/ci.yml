@@ -36,7 +36,7 @@ jobs:
 
   validate:
     name: validate
-    runs-on: cncf-ubuntu-4-16-x86
+    runs-on: ${{ github.repository_owner == 'podman-container-tools' && 'cncf-ubuntu-4-16-x86' || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       pull-requests: read # For tests/validate/pr-should-include-tests to query PR labels.
@@ -58,7 +58,7 @@ jobs:
           # the fork point against the base branch.
           fetch-depth: 0
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version: stable # use latest go for golangci-lint
           cache: false
@@ -86,14 +86,14 @@ jobs:
 
   vendor:
     name: vendor
-    runs-on: cncf-ubuntu-2-8-x86
+    runs-on: ${{ github.repository_owner == 'podman-container-tools' && 'cncf-ubuntu-2-8-x86' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
           cache: true # zizmor: ignore[cache-poisoning] not used for release builds
@@ -106,14 +106,14 @@ jobs:
 
   cross:
     name: cross
-    runs-on: cncf-ubuntu-8-32-x86
-    timeout-minutes: 30
+    runs-on: ${{ github.repository_owner == 'podman-container-tools' && 'cncf-ubuntu-8-32-x86' || 'ubuntu-latest' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
           cache: true # zizmor: ignore[cache-poisoning] not used for release builds
@@ -131,7 +131,7 @@ jobs:
         storage: [vfs, overlay]
     uses: $/.github/workflows/lima.yml
     with:
-      runner: cncf-ubuntu-4-16-x86
+      runner: ${{ github.repository_owner == 'podman-container-tools' && 'cncf-ubuntu-4-16-x86' || 'ubuntu-latest' }}
       test: unit
       storage: ${{ matrix.storage }}
       priv: root
@@ -148,7 +148,7 @@ jobs:
         storage: [vfs, overlay]
     uses: $/.github/workflows/lima.yml
     with:
-      runner: cncf-ubuntu-8-32-x86
+      runner: ${{ github.repository_owner == 'podman-container-tools' && 'cncf-ubuntu-8-32-x86' || 'ubuntu-latest' }}
       test: conformance
       storage: ${{ matrix.storage }}
       priv: root
@@ -171,7 +171,7 @@ jobs:
             distro: fedora-rawhide
     uses: $/.github/workflows/lima.yml
     with:
-      runner: cncf-ubuntu-8-32-x86
+      runner: ${{ github.repository_owner == 'podman-container-tools' && 'cncf-ubuntu-8-32-x86' || 'ubuntu-latest' }}
       test: integration
       storage: ${{ matrix.storage }}
       priv: ${{ matrix.priv }}
@@ -184,7 +184,7 @@ jobs:
     name: in_podman
     uses: $/.github/workflows/lima.yml
     with:
-      runner: cncf-ubuntu-8-32-x86
+      runner: ${{ github.repository_owner == 'podman-container-tools' && 'cncf-ubuntu-8-32-x86' || 'ubuntu-latest' }}
       test: in_podman
       storage: vfs
       priv: root
@@ -201,7 +201,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
           cache: true # zizmor: ignore[cache-poisoning] not used for release builds

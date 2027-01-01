@@ -578,6 +578,9 @@ technology, reusing the host's control group, network, IPC, and PID namespaces,
 and creating private mount and UTS namespaces, and creating user namespaces
 only when they're required for ID mapping).
 
+On AIX, *chroot* is the default and the only supported type, and options that
+ask for other isolation are refused. See `hack/aix/README.md` in the sources.
+
 Note: You can also override the default isolation type by setting the
 BUILDAH\_ISOLATION environment variable.  `export BUILDAH_ISOLATION=oci`
 

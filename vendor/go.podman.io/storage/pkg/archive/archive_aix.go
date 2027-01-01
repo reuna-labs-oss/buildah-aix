@@ -107,9 +107,21 @@ func handleTarTypeBlockCharFifo(hdr *tar.Header, path string) error {
 }
 
 // handleLLink creates a hard link without following symlinks.
-// AIX has no linkat(2) in x/sys/unix; syscall.Link is the available primitive.
-// Note: AIX link(2) may follow a symlink source; this matches the behaviour
-// of the BSD path used on other non-Linux platforms.
+//
+// link(2) on AIX follows a symlink given as the source, and x/sys/unix has no
+// linkat(2) for AIX. A hard link to a symlink is the same thing as a second
+// symlink with the same target, so create that instead.
 func handleLLink(targetPath, path string) error {
+	fi, err := os.Lstat(targetPath)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(targetPath)
+		if err != nil {
+			return err
+		}
+		return os.Symlink(target, path)
+	}
 	return syscall.Link(targetPath, path)
 }

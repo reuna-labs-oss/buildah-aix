@@ -19,7 +19,6 @@ import (
 	"go.podman.io/common/pkg/cgroups"
 	"go.podman.io/common/pkg/config"
 	"go.podman.io/storage"
-	"go.podman.io/storage/pkg/system"
 	"go.podman.io/storage/pkg/unshare"
 	"tags.cncf.io/container-device-interface/pkg/cdi"
 )
@@ -71,7 +70,7 @@ func hostInfo() map[string]any {
 	ociruntime := util.Runtime()
 	info["OCIRuntime"] = ociruntime
 
-	mi, err := system.ReadMemInfo()
+	mi, err := putil.ReadMemInfo()
 	if err != nil {
 		logrus.Error(err, "err reading memory info")
 		info["MemTotal"] = ""
@@ -182,6 +181,14 @@ func getHostDistributionInfo() map[string]string {
 	// or the file
 	dist["Distribution"] = "unknown"
 	dist["Version"] = "unknown"
+
+	if runtime.GOOS == "aix" {
+		dist["Distribution"] = "aix"
+		if version, err := putil.ReadKernelVersion(); err == nil {
+			dist["Version"] = version
+		}
+		return dist
+	}
 
 	f, err := os.Open("/etc/os-release")
 	if err != nil {
