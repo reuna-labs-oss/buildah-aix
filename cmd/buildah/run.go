@@ -105,6 +105,9 @@ func runInit() {
 }
 
 func runCmd(c *cobra.Command, args []string, iopts runInputOptions) error {
+	if err := parse.CheckPlatformOptions(c.Flag); err != nil {
+		return err
+	}
 	if len(args) == 0 {
 		return errors.New("container ID must be specified")
 	}

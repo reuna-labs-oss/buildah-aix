@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -116,6 +117,10 @@ func CommonBuildOptionsFromFlagSet(flags *pflag.FlagSet, findFlagFunc func(name 
 		noDNS       bool
 		err         error
 	)
+
+	if err := CheckPlatformOptions(findFlagFunc); err != nil {
+		return nil, err
+	}
 
 	memVal, _ := flags.GetString("memory")
 	if memVal != "" {
@@ -1177,16 +1182,14 @@ func NamespaceOptionsFromFlagSet(flags *pflag.FlagSet, findFlagFunc func(name st
 func defaultIsolation() (define.Isolation, error) {
 	isolation, isSet := os.LookupEnv("BUILDAH_ISOLATION")
 	if isSet {
-		switch strings.ToLower(isolation) {
-		case "oci":
-			return define.IsolationOCI, nil
-		case "rootless":
-			return define.IsolationOCIRootless, nil
-		case "chroot":
-			return define.IsolationChroot, nil
-		default:
-			return 0, fmt.Errorf("unrecognized $BUILDAH_ISOLATION value %q", isolation)
+		result, err := isolationForPlatform(runtime.GOOS, isolation)
+		if err != nil {
+			return 0, fmt.Errorf("parsing $BUILDAH_ISOLATION: %w", err)
 		}
+		return result, nil
+	}
+	if runtime.GOOS == "aix" {
+		return define.IsolationChroot, nil
 	}
 	if unshare.IsRootless() {
 		return define.IsolationOCIRootless, nil
@@ -1197,18 +1200,31 @@ func defaultIsolation() (define.Isolation, error) {
 // IsolationOption parses the --isolation flag.
 func IsolationOption(isolation string) (define.Isolation, error) {
 	if isolation != "" {
-		switch strings.ToLower(isolation) {
-		case "oci", "default":
-			return define.IsolationOCI, nil
-		case "rootless":
-			return define.IsolationOCIRootless, nil
-		case "chroot":
-			return define.IsolationChroot, nil
-		default:
-			return 0, fmt.Errorf("unrecognized isolation type %q", isolation)
-		}
+		return isolationForPlatform(runtime.GOOS, isolation)
 	}
 	return defaultIsolation()
+}
+
+func isolationForPlatform(goos, isolation string) (define.Isolation, error) {
+	isolation = strings.ToLower(isolation)
+	if goos == "aix" {
+		switch isolation {
+		case "default", "chroot":
+			return define.IsolationChroot, nil
+		case "oci", "rootless":
+			return 0, fmt.Errorf("isolation type %q is not supported on AIX, only \"chroot\" is", isolation)
+		}
+	}
+	switch isolation {
+	case "oci", "default":
+		return define.IsolationOCI, nil
+	case "rootless":
+		return define.IsolationOCIRootless, nil
+	case "chroot":
+		return define.IsolationChroot, nil
+	default:
+		return 0, fmt.Errorf("unrecognized isolation type %q", isolation)
+	}
 }
 
 // Device parses device mapping string to a src, dest & permissions string
