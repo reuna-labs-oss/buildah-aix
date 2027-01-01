@@ -1,10 +1,12 @@
 package util //nolint:revive,nolintlint
 
-import (
-	"errors"
-	"time"
-)
+import "time"
 
+// ReadUptime returns the time since init was started.
 func ReadUptime() (time.Duration, error) {
-	return 0, errors.New("readUptime not supported on aix")
+	out, err := hostCommand("/usr/bin/ps", "-o", "etime=", "-p", "1")
+	if err != nil {
+		return 0, err
+	}
+	return parseElapsed(out)
 }
