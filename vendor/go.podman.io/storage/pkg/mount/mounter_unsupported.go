@@ -1,4 +1,4 @@
-//go:build !linux && !(freebsd && cgo)
+//go:build !linux && !(freebsd && cgo) && !aix
 
 package mount
 

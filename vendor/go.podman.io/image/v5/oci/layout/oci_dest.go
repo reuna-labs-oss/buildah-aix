@@ -260,8 +260,6 @@ func (d *ociImageDestination) PutManifest(ctx context.Context, m []byte, instanc
 		return nil
 	}
 
-	// If we had platform information, we'd build an imgspecv1.Platform structure here.
-
 	// Start filling out the descriptor for this entry
 	desc := imgspecv1.Descriptor{}
 	desc.Digest = digest
@@ -273,6 +271,7 @@ func (d *ociImageDestination) PutManifest(ctx context.Context, m []byte, instanc
 
 	// If we knew the MIME type, we wouldn't have to guess here.
 	desc.MediaType = manifest.GuessMIMEType(m)
+	desc.Platform = d.platform(m, desc.MediaType)
 
 	d.addManifest(&desc)
 

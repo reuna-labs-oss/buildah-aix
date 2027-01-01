@@ -1,0 +1,942 @@
+diff --git a/vendor/github.com/moby/sys/mountinfo/mounted_unix.go b/vendor/github.com/moby/sys/mountinfo/mounted_unix.go
+index 47873b6..16f2b33 100644
+--- a/vendor/github.com/moby/sys/mountinfo/mounted_unix.go
++++ b/vendor/github.com/moby/sys/mountinfo/mounted_unix.go
+@@ -1,4 +1,4 @@
+-//go:build linux || freebsd || openbsd || darwin
++//go:build linux || freebsd || openbsd || darwin || aix
+ 
+ package mountinfo
+ 
+diff --git b/vendor/github.com/moby/sys/mountinfo/mountinfo_aix.go b/vendor/github.com/moby/sys/mountinfo/mountinfo_aix.go
+new file mode 100644
+index 0000000..ceab98f
+--- /dev/null
++++ b/vendor/github.com/moby/sys/mountinfo/mountinfo_aix.go
+@@ -0,0 +1,40 @@
++//go:build aix
++
++package mountinfo
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++)
++
++// parseMountTable runs mount(8) and applies the optional filter. There is no
++// other way to get the mount table without cgo: AIX has no /proc/mounts, and
++// x/sys/unix has no mntctl(2).
++func parseMountTable(filter FilterFunc) ([]*Info, error) {
++	cmd := exec.Command("/usr/sbin/mount")
++	cmd.Env = append(os.Environ(), "LC_ALL=C") // the names of the months depend on the locale
++	out, err := cmd.Output()
++	if err != nil {
++		return nil, fmt.Errorf("mountinfo: /usr/sbin/mount: %w", err)
++	}
++	return parseMountOutput(out, filter)
++}
++
++// mounted looks path up in the mount table. Comparing st_dev with the parent's,
++// as other platforms do, would miss namefs mounts of the same file system.
++func mounted(path string) (bool, error) {
++	path, err := normalizePath(path)
++	if err != nil {
++		return false, err
++	}
++	return mountedByMountinfo(path)
++}
++
++func mountOf(path string) (*Info, error) {
++	return mountOfByParentsSlow(path)
++}
++
++func submounts(path string) ([]*Info, error) {
++	return submountsByPrefixSlow(path)
++}
+diff --git b/vendor/github.com/moby/sys/mountinfo/mountinfo_aixparse.go b/vendor/github.com/moby/sys/mountinfo/mountinfo_aixparse.go
+new file mode 100644
+index 0000000..16ed915
+--- /dev/null
++++ b/vendor/github.com/moby/sys/mountinfo/mountinfo_aixparse.go
+@@ -0,0 +1,73 @@
++package mountinfo
++
++import (
++	"bytes"
++	"fmt"
++	"regexp"
++	"strings"
++)
++
++// aixMountLine matches the end of a line of AIX's mount(8), which looks like
++//
++//	  node       mounted        mounted over    vfs       date        options
++//	-------- ---------------  ---------------  ------ ------------ ---------------
++//	         /dev/hd4         /                jfs2   Dec 31 23:59 rw,log=/dev/hd8
++//	         /usr             /var/tmp/c/rootfs/usr namefs Jan 01 00:04 ro,nosuid
++//	server   /export          /mnt/nfs         nfs3   Jul 04 12:00
++//
++// Values longer than their column push the rest of the line to the right.
++var aixMountLine = regexp.MustCompile(`^(.*\S)\s+(\S+)\s+[A-Z][a-z]{2} [ 0-9]\d \d\d:\d\d(?:\s+(.*))?$`)
++
++// parseMountOutput parses the output of AIX's mount(8) in the C locale. It is
++// not in mountinfo_aix.go so that it can be tested everywhere.
++func parseMountOutput(data []byte, filter FilterFunc) ([]*Info, error) {
++	_, body, found := bytes.Cut(data, []byte("\n--------"))
++	if !found {
++		return nil, fmt.Errorf("mountinfo: unexpected output of mount: %q", data)
++	}
++	_, body, _ = bytes.Cut(body, []byte("\n"))
++
++	var infos []*Info
++	for line := range strings.Lines(string(body)) {
++		line = strings.TrimRight(line, " \r\n")
++		if line == "" {
++			continue
++		}
++		m := aixMountLine.FindStringSubmatch(line)
++		if m == nil {
++			// Callers decide from this table whether a directory can be
++			// removed, so do not skip a mount silently.
++			return nil, fmt.Errorf("mountinfo: cannot parse %q", line)
++		}
++		// Names can contain spaces, but a mount point is absolute.
++		i := strings.LastIndex(m[1], " /")
++		if i < 0 {
++			return nil, fmt.Errorf("mountinfo: cannot parse %q", line)
++		}
++		source, mountpoint := strings.TrimSpace(m[1][:i]), m[1][i+1:]
++		if line[0] != ' ' {
++			// The name of an NFS server comes first.
++			if _, path, ok := strings.Cut(source, " "); ok {
++				source = strings.TrimSpace(path)
++			}
++		}
++		info := &Info{
++			Mountpoint: mountpoint,
++			FSType:     m[2],
++			Source:     source,
++			Options:    m[3],
++		}
++
++		var skip, stop bool
++		if filter != nil {
++			skip, stop = filter(info)
++		}
++		if !skip {
++			infos = append(infos, info)
++		}
++		if stop {
++			break
++		}
++	}
++	return infos, nil
++}
+diff --git b/vendor/github.com/moby/sys/mountinfo/mountinfo_aixparse_test.go b/vendor/github.com/moby/sys/mountinfo/mountinfo_aixparse_test.go
+new file mode 100644
+index 0000000..215a242
+--- /dev/null
++++ b/vendor/github.com/moby/sys/mountinfo/mountinfo_aixparse_test.go
+@@ -0,0 +1,57 @@
++package mountinfo
++
++import (
++	"strings"
++	"testing"
++)
++
++// Output of /usr/sbin/mount on AIX 7.2, with an NFS mount added.
++const aixMountOutput = `  node       mounted        mounted over    vfs       date        options      
++-------- ---------------  ---------------  ------ ------------ --------------- 
++         /dev/hd4         /                jfs2   Dec 31 23:59 rw,log=/dev/hd8 
++         /proc            /proc            procfs Jan 01 00:00 rw              
++         /dev/livedump    /var/adm/ras/livedump jfs2   Jan 01 00:00 rw,log=/dev/hd8 
++server   /export/home     /mnt/nfs         nfs3   Jul 04 12:00 
++longservername.example.com /export/home     /mnt/nfs2        nfs3   Jul 04 12:00 bg,hard,intr
++         /usr             /tmp/bfacts/view/usr namefs Jan 01 00:04 ro,nosuid       
++         /tmp/bfacts/h    /tmp/bfacts/src/a b namefs Jan 01 00:04 rw              
++`
++
++func TestParseAIXMountOutput(t *testing.T) {
++	want := []Info{
++		{Mountpoint: "/", Source: "/dev/hd4", FSType: "jfs2", Options: "rw,log=/dev/hd8"},
++		{Mountpoint: "/proc", Source: "/proc", FSType: "procfs", Options: "rw"},
++		{Mountpoint: "/var/adm/ras/livedump", Source: "/dev/livedump", FSType: "jfs2", Options: "rw,log=/dev/hd8"},
++		{Mountpoint: "/mnt/nfs", Source: "/export/home", FSType: "nfs3"},
++		{Mountpoint: "/mnt/nfs2", Source: "/export/home", FSType: "nfs3", Options: "bg,hard,intr"},
++		{Mountpoint: "/tmp/bfacts/view/usr", Source: "/usr", FSType: "namefs", Options: "ro,nosuid"},
++		{Mountpoint: "/tmp/bfacts/src/a b", Source: "/tmp/bfacts/h", FSType: "namefs", Options: "rw"},
++	}
++	got, err := parseMountOutput([]byte(aixMountOutput), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(got) != len(want) {
++		t.Fatalf("got %d mounts, want %d", len(got), len(want))
++	}
++	for i := range want {
++		if *got[i] != want[i] {
++			t.Errorf("mount %d: got %+v, want %+v", i, *got[i], want[i])
++		}
++	}
++
++	got, err = parseMountOutput([]byte(aixMountOutput), PrefixFilter("/tmp/bfacts"))
++	if err != nil || len(got) != 2 {
++		t.Errorf("with a filter: got %d mounts, %v", len(got), err)
++	}
++}
++
++func TestParseAIXMountOutputErrors(t *testing.T) {
++	// A month of another locale must not make a mount disappear.
++	localized := strings.Replace(aixMountOutput, "Jan 01 00:04 ro,nosuid", "01 Jan 00:04 ro,nosuid", 1)
++	for _, in := range []string{"", "mount: 0506-301 something failed\n", localized} {
++		if got, err := parseMountOutput([]byte(in), nil); err == nil {
++			t.Errorf("no error for %q, got %d mounts", in, len(got))
++		}
++	}
++}
+diff --git a/vendor/github.com/moby/sys/mountinfo/mountinfo_unsupported.go b/vendor/github.com/moby/sys/mountinfo/mountinfo_unsupported.go
+index 47f3f5e..23f18f6 100644
+--- a/vendor/github.com/moby/sys/mountinfo/mountinfo_unsupported.go
++++ b/vendor/github.com/moby/sys/mountinfo/mountinfo_unsupported.go
+@@ -1,4 +1,4 @@
+-//go:build !windows && !linux && !freebsd && !openbsd && !darwin
++//go:build !windows && !linux && !freebsd && !openbsd && !darwin && !aix
+ 
+ package mountinfo
+ 
+diff --git a/vendor/github.com/moby/sys/user/lookup_unix.go b/vendor/github.com/moby/sys/user/lookup_unix.go
+index 570793f..d70d128 100644
+--- a/vendor/github.com/moby/sys/user/lookup_unix.go
++++ b/vendor/github.com/moby/sys/user/lookup_unix.go
+@@ -1,4 +1,4 @@
+-//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd || solaris
++//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd || solaris || aix
+ 
+ package user
+ 
+diff --git b/vendor/github.com/moby/term/term_aix.go b/vendor/github.com/moby/term/term_aix.go
+new file mode 100644
+index 0000000..aa14f26
+--- /dev/null
++++ b/vendor/github.com/moby/term/term_aix.go
+@@ -0,0 +1,102 @@
++//go:build aix
++
++package term
++
++import (
++	"errors"
++	"io"
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// ErrInvalidState is returned if the state of the terminal is invalid.
++//
++// Deprecated: ErrInvalidState is no longer used.
++var ErrInvalidState = errors.New("Invalid terminal state")
++
++// terminalState holds the platform-specific state / console mode for the terminal.
++type terminalState struct {
++	termios unix.Termios
++}
++
++func stdStreams() (stdIn io.ReadCloser, stdOut, stdErr io.Writer) {
++	return os.Stdin, os.Stdout, os.Stderr
++}
++
++func getFdInfo(in interface{}) (uintptr, bool) {
++	var inFd uintptr
++	var isTerminalIn bool
++	if file, ok := in.(*os.File); ok {
++		inFd = file.Fd()
++		isTerminalIn = isTerminal(inFd)
++	}
++	return inFd, isTerminalIn
++}
++
++func getWinsize(fd uintptr) (*Winsize, error) {
++	uws, err := unix.IoctlGetWinsize(int(fd), unix.TIOCGWINSZ)
++	ws := &Winsize{Height: uws.Row, Width: uws.Col, x: uws.Xpixel, y: uws.Ypixel}
++	return ws, err
++}
++
++func setWinsize(fd uintptr, ws *Winsize) error {
++	// On AIX, IoctlSetWinsize takes req as int (ioctl_signed.go).
++	// TIOCSWINSZ = 0xffffffff80087467 overflows a compile-time int constant,
++	// so we store it in a variable first; the run-time conversion from uint64
++	// to int is well-defined on the 64-bit ppc64 ABI (signed wrap).
++	tiocswinsz := uint64(unix.TIOCSWINSZ)
++	return unix.IoctlSetWinsize(int(fd), int(tiocswinsz), &unix.Winsize{
++		Row:    ws.Height,
++		Col:    ws.Width,
++		Xpixel: ws.x,
++		Ypixel: ws.y,
++	})
++}
++
++func isTerminal(fd uintptr) bool {
++	_, err := tcget(fd)
++	return err == nil
++}
++
++func restoreTerminal(fd uintptr, state *State) error {
++	if state == nil {
++		return errors.New("invalid terminal state")
++	}
++	return tcset(fd, &state.termios)
++}
++
++func saveState(fd uintptr) (*State, error) {
++	termios, err := tcget(fd)
++	if err != nil {
++		return nil, err
++	}
++	return &State{termios: *termios}, nil
++}
++
++func disableEcho(fd uintptr, state *State) error {
++	newState := state.termios
++	newState.Lflag &^= unix.ECHO
++
++	return tcset(fd, &newState)
++}
++
++func setRawTerminal(fd uintptr) (*State, error) {
++	return makeRaw(fd)
++}
++
++func setRawTerminalOutput(uintptr) (*State, error) {
++	return nil, nil
++}
++
++func tcget(fd uintptr) (*unix.Termios, error) {
++	p, err := unix.IoctlGetTermios(int(fd), getTermios)
++	if err != nil {
++		return nil, err
++	}
++	return p, nil
++}
++
++func tcset(fd uintptr, p *unix.Termios) error {
++	return unix.IoctlSetTermios(int(fd), setTermios, p)
++}
+diff --git a/vendor/github.com/moby/term/term_unix.go b/vendor/github.com/moby/term/term_unix.go
+index 579ce55..4af1147 100644
+--- a/vendor/github.com/moby/term/term_unix.go
++++ b/vendor/github.com/moby/term/term_unix.go
+@@ -1,5 +1,5 @@
+-//go:build !windows
+-// +build !windows
++//go:build !windows && !aix
++// +build !windows,!aix
+ 
+ package term
+ 
+diff --git b/vendor/go.podman.io/common/pkg/config/config_aix.go b/vendor/go.podman.io/common/pkg/config/config_aix.go
+new file mode 100644
+index 0000000..58be479
+--- /dev/null
++++ b/vendor/go.podman.io/common/pkg/config/config_aix.go
+@@ -0,0 +1,10 @@
++//go:build aix
++
++package config
++
++var defaultHelperBinariesDir = []string{
++	"/usr/bin",
++	"/usr/local/bin",
++	"/usr/local/libexec/podman",
++	"/usr/local/lib/podman",
++}
+diff --git b/vendor/go.podman.io/common/pkg/config/default_aix.go b/vendor/go.podman.io/common/pkg/config/default_aix.go
+new file mode 100644
+index 0000000..c721b1d
+--- /dev/null
++++ b/vendor/go.podman.io/common/pkg/config/default_aix.go
+@@ -0,0 +1,25 @@
++//go:build aix
++
++package config
++
++// DefaultInitPath is the default path to the container-init binary.
++// Inherited from default_common.go (//go:build !freebsd && !netbsd) which also
++// compiles on AIX; this file does not redefine it.
++
++func getDefaultCgroupsMode() string {
++	// AIX has no cgroups; return "disabled" so callers get a predictable value.
++	return "disabled"
++}
++
++func getDefaultLockType() string {
++	return "file"
++}
++
++func getLibpodTmpDir() string {
++	return "/var/run/libpod"
++}
++
++// getDefaultMachineVolumes returns default mounted volumes.
++func getDefaultMachineVolumes() []string {
++	return []string{"$HOME:$HOME"}
++}
+diff --git a/vendor/go.podman.io/common/pkg/config/default_unix_notdarwin.go b/vendor/go.podman.io/common/pkg/config/default_unix_notdarwin.go
+index 913dd77..80bbf96 100644
+--- a/vendor/go.podman.io/common/pkg/config/default_unix_notdarwin.go
++++ b/vendor/go.podman.io/common/pkg/config/default_unix_notdarwin.go
+@@ -1,4 +1,4 @@
+-//go:build linux || freebsd || netbsd || openbsd
++//go:build linux || freebsd || netbsd || openbsd || aix
+ 
+ package config
+ 
+diff --git a/vendor/go.podman.io/common/pkg/password/password_supported.go b/vendor/go.podman.io/common/pkg/password/password_supported.go
+index 52a56b6..e7250d5 100644
+--- a/vendor/go.podman.io/common/pkg/password/password_supported.go
++++ b/vendor/go.podman.io/common/pkg/password/password_supported.go
+@@ -1,4 +1,4 @@
+-//go:build linux || darwin || freebsd || netbsd
++//go:build linux || darwin || freebsd || netbsd || aix
+ 
+ package password
+ 
+diff --git a/vendor/go.podman.io/image/v5/oci/layout/oci_dest.go b/vendor/go.podman.io/image/v5/oci/layout/oci_dest.go
+index 8423e7f..2d0d531 100644
+--- a/vendor/go.podman.io/image/v5/oci/layout/oci_dest.go
++++ b/vendor/go.podman.io/image/v5/oci/layout/oci_dest.go
+@@ -260,8 +260,6 @@ func (d *ociImageDestination) PutManifest(ctx context.Context, m []byte, instanc
+ 		return nil
+ 	}
+ 
+-	// If we had platform information, we'd build an imgspecv1.Platform structure here.
+-
+ 	// Start filling out the descriptor for this entry
+ 	desc := imgspecv1.Descriptor{}
+ 	desc.Digest = digest
+@@ -273,6 +271,7 @@ func (d *ociImageDestination) PutManifest(ctx context.Context, m []byte, instanc
+ 
+ 	// If we knew the MIME type, we wouldn't have to guess here.
+ 	desc.MediaType = manifest.GuessMIMEType(m)
++	desc.Platform = d.platform(m, desc.MediaType)
+ 
+ 	d.addManifest(&desc)
+ 
+diff --git b/vendor/go.podman.io/image/v5/oci/layout/oci_dest_platform.go b/vendor/go.podman.io/image/v5/oci/layout/oci_dest_platform.go
+new file mode 100644
+index 0000000..2a0984a
+--- /dev/null
++++ b/vendor/go.podman.io/image/v5/oci/layout/oci_dest_platform.go
+@@ -0,0 +1,36 @@
++package layout
++
++import (
++	"encoding/json"
++	"os"
++
++	imgspecv1 "github.com/opencontainers/image-spec/specs-go/v1"
++)
++
++// platform returns the platform of the image that manifest m describes, taken
++// from the configuration blob that was already written, or nil if it is not
++// known. containerd takes an image without a platform in the index for a Linux
++// one, and does not import it on other systems.
++func (d *ociImageDestination) platform(m []byte, mimeType string) *imgspecv1.Platform {
++	if mimeType != imgspecv1.MediaTypeImageManifest {
++		return nil
++	}
++	var man imgspecv1.Manifest
++	if err := json.Unmarshal(m, &man); err != nil || man.Config.MediaType != imgspecv1.MediaTypeImageConfig {
++		return nil
++	}
++	path, err := destBlobPath(d.ref, man.Config.Digest, d.sharedBlobDir)
++	if err != nil {
++		return nil
++	}
++	b, err := os.ReadFile(path)
++	if err != nil {
++		return nil
++	}
++	var config imgspecv1.Image
++	if err := json.Unmarshal(b, &config); err != nil || config.OS == "" || config.Architecture == "" {
++		return nil
++	}
++	platform := config.Platform
++	return &platform
++}
+diff --git b/vendor/go.podman.io/image/v5/oci/layout/oci_dest_platform_test.go b/vendor/go.podman.io/image/v5/oci/layout/oci_dest_platform_test.go
+new file mode 100644
+index 0000000..1de9899
+--- /dev/null
++++ b/vendor/go.podman.io/image/v5/oci/layout/oci_dest_platform_test.go
+@@ -0,0 +1,68 @@
++package layout
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/opencontainers/go-digest"
++	imgspecv1 "github.com/opencontainers/image-spec/specs-go/v1"
++	"go.podman.io/image/v5/pkg/blobinfocache/none"
++	"go.podman.io/image/v5/types"
++)
++
++func TestPutManifestPlatform(t *testing.T) {
++	for _, tc := range []struct {
++		config string
++		want   *imgspecv1.Platform
++	}{
++		{`{"architecture":"ppc64","os":"aix","rootfs":{"type":"layers","diff_ids":[]}}`, &imgspecv1.Platform{Architecture: "ppc64", OS: "aix"}},
++		{`{"architecture":"arm","variant":"v7","os":"linux"}`, &imgspecv1.Platform{Architecture: "arm", Variant: "v7", OS: "linux"}},
++		{`{}`, nil},
++	} {
++		dir := t.TempDir()
++		ref, err := NewReference(dir, "tag")
++		if err != nil {
++			t.Fatal(err)
++		}
++		dest, err := ref.NewImageDestination(t.Context(), nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer dest.Close()
++		info := types.BlobInfo{Digest: digest.FromString(tc.config), Size: int64(len(tc.config))}
++		if _, err := dest.PutBlob(t.Context(), bytes.NewReader([]byte(tc.config)), info, none.NoCache, true); err != nil {
++			t.Fatal(err)
++		}
++		m := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":%q,"digest":%q,"size":%d},"layers":[]}`,
++			imgspecv1.MediaTypeImageManifest, imgspecv1.MediaTypeImageConfig, info.Digest, info.Size)
++		if err := dest.PutManifest(t.Context(), []byte(m), nil); err != nil {
++			t.Fatal(err)
++		}
++		if err := dest.Commit(t.Context(), nil); err != nil {
++			t.Fatal(err)
++		}
++		b, err := os.ReadFile(filepath.Join(dir, "index.json"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		var index imgspecv1.Index
++		if err := json.Unmarshal(b, &index); err != nil {
++			t.Fatal(err)
++		}
++		if got, _ := json.Marshal(index.Manifests[0].Platform); len(index.Manifests) != 1 || string(got) != mustMarshal(t, tc.want) {
++			t.Errorf("config %s: got platform %s", tc.config, got)
++		}
++	}
++}
++
++func mustMarshal(t *testing.T, v any) string {
++	b, err := json.Marshal(v)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(b)
++}
+diff --git a/vendor/go.podman.io/storage/internal/rawfilelock/rawfilelock_unix.go b/vendor/go.podman.io/storage/internal/rawfilelock/rawfilelock_unix.go
+index 2685540..7e8cedc 100644
+--- a/vendor/go.podman.io/storage/internal/rawfilelock/rawfilelock_unix.go
++++ b/vendor/go.podman.io/storage/internal/rawfilelock/rawfilelock_unix.go
+@@ -3,6 +3,7 @@
+ package rawfilelock
+ 
+ import (
++	"io"
+ 	"time"
+ 
+ 	"golang.org/x/sys/unix"
+@@ -23,7 +24,7 @@ func lockHandle(fd fileHandle, lType LockType, nonblocking bool) error {
+ 	}
+ 	lk := unix.Flock_t{
+ 		Type:   int16(fType),
+-		Whence: int16(unix.SEEK_SET),
++		Whence: int16(io.SeekStart), // unix.SEEK_SET is not defined on AIX
+ 		Start:  0,
+ 		Len:    0,
+ 	}
+diff --git b/vendor/go.podman.io/storage/internal/stat/stat_aix.go b/vendor/go.podman.io/storage/internal/stat/stat_aix.go
+new file mode 100644
+index 0000000..7bb27f1
+--- /dev/null
++++ b/vendor/go.podman.io/storage/internal/stat/stat_aix.go
+@@ -0,0 +1,18 @@
++package stat
++
++import "syscall"
++
++// FromStatT converts a syscall.Stat_t type to a StatT type
++func FromStatT(s *syscall.Stat_t) *StatT {
++	return &StatT{
++		size: s.Size,
++		mode: uint32(s.Mode),
++		uid:  s.Uid,
++		gid:  s.Gid,
++		rdev: uint64(s.Rdev),
++		// AIX syscall.Stat_t.Mtim is StTimespec_t {Sec int64, Nsec int32},
++		// not syscall.Timespec {Sec int64, Nsec int64}. Build field by field.
++		mtim: syscall.Timespec{Sec: s.Mtim.Sec, Nsec: int64(s.Mtim.Nsec)},
++		dev:  uint64(s.Dev),
++	}
++}
+diff --git b/vendor/go.podman.io/storage/pkg/archive/archive_aix.go b/vendor/go.podman.io/storage/pkg/archive/archive_aix.go
+new file mode 100644
+index 0000000..6aea4a7
+--- /dev/null
++++ b/vendor/go.podman.io/storage/pkg/archive/archive_aix.go
+@@ -0,0 +1,127 @@
++//go:build aix
++
++package archive
++
++import (
++	"archive/tar"
++	"errors"
++	"os"
++	"syscall"
++
++	"go.podman.io/storage/pkg/idtools"
++	"go.podman.io/storage/pkg/system"
++	"golang.org/x/sys/unix"
++)
++
++func init() {
++	sysStatOverride = statUnix
++}
++
++// statUnix populates hdr from system-dependent fields of fi without performing
++// any OS lookups.
++// Adapted from Moby.
++func statUnix(fi os.FileInfo, hdr *tar.Header) error {
++	s, ok := fi.Sys().(*syscall.Stat_t)
++	if !ok {
++		return nil
++	}
++
++	hdr.Uid = int(s.Uid)
++	hdr.Gid = int(s.Gid)
++
++	if s.Mode&unix.S_IFMT == unix.S_IFBLK ||
++		s.Mode&unix.S_IFMT == unix.S_IFCHR {
++		hdr.Devmajor = int64(unix.Major(uint64(s.Rdev))) //nolint:unconvert,nolintlint
++		hdr.Devminor = int64(unix.Minor(uint64(s.Rdev))) //nolint:unconvert,nolintlint
++	}
++
++	return nil
++}
++
++// fixVolumePathPrefix does platform specific processing to ensure that if
++// the path being passed in is not in a volume path format, convert it to one.
++func fixVolumePathPrefix(srcPath string) string {
++	return srcPath
++}
++
++// CanonicalTarNameForPath returns platform-specific filepath
++// to canonical posix-style path for tar archival. p is relative
++// path.
++func CanonicalTarNameForPath(p string) (string, error) {
++	return p, nil // already unix-style
++}
++
++// chmodTarEntry is used to adjust the file permissions used in tar header based
++// on the platform the archival is done.
++
++func chmodTarEntry(perm os.FileMode) os.FileMode {
++	return perm // noop for unix as golang APIs provide perm bits correctly
++}
++
++func setHeaderForSpecialDevice(hdr *tar.Header, stat any) {
++	s, ok := stat.(*syscall.Stat_t)
++
++	if ok {
++		// Currently go does not fill in the major/minors
++		if s.Mode&unix.S_IFMT == unix.S_IFBLK ||
++			s.Mode&unix.S_IFMT == unix.S_IFCHR {
++			hdr.Devmajor = int64(unix.Major(uint64(s.Rdev))) //nolint: unconvert,nolintlint
++			hdr.Devminor = int64(unix.Minor(uint64(s.Rdev))) //nolint: unconvert,nolintlint
++		}
++	}
++}
++
++func getInodeFromStat(stat any) (inode uint64) {
++	s, ok := stat.(*syscall.Stat_t)
++
++	if ok {
++		inode = s.Ino
++	}
++
++	return inode
++}
++
++func getFileUIDGID(stat any) (idtools.IDPair, error) {
++	s, ok := stat.(*syscall.Stat_t)
++
++	if !ok {
++		return idtools.IDPair{}, errors.New("cannot convert stat value to syscall.Stat_t")
++	}
++	return idtools.IDPair{UID: int(s.Uid), GID: int(s.Gid)}, nil
++}
++
++// handleTarTypeBlockCharFifo is an OS-specific helper function used by
++// createTarFile to handle the following types of header: Block; Char; Fifo
++func handleTarTypeBlockCharFifo(hdr *tar.Header, path string) error {
++	mode := uint32(hdr.Mode & 0o7777)
++	switch hdr.Typeflag {
++	case tar.TypeBlock:
++		mode |= unix.S_IFBLK
++	case tar.TypeChar:
++		mode |= unix.S_IFCHR
++	case tar.TypeFifo:
++		mode |= unix.S_IFIFO
++	}
++
++	return system.Mknod(path, mode, system.Mkdev(hdr.Devmajor, hdr.Devminor))
++}
++
++// handleLLink creates a hard link without following symlinks.
++//
++// link(2) on AIX follows a symlink given as the source, and x/sys/unix has no
++// linkat(2) for AIX. A hard link to a symlink is the same thing as a second
++// symlink with the same target, so create that instead.
++func handleLLink(targetPath, path string) error {
++	fi, err := os.Lstat(targetPath)
++	if err != nil {
++		return err
++	}
++	if fi.Mode()&os.ModeSymlink != 0 {
++		target, err := os.Readlink(targetPath)
++		if err != nil {
++			return err
++		}
++		return os.Symlink(target, path)
++	}
++	return syscall.Link(targetPath, path)
++}
+diff --git a/vendor/go.podman.io/storage/pkg/archive/archive_bsd.go b/vendor/go.podman.io/storage/pkg/archive/archive_bsd.go
+index c33ccb7..8657e73 100644
+--- a/vendor/go.podman.io/storage/pkg/archive/archive_bsd.go
++++ b/vendor/go.podman.io/storage/pkg/archive/archive_bsd.go
+@@ -1,4 +1,4 @@
+-//go:build netbsd || freebsd || darwin
++//go:build netbsd || freebsd || darwin || aix
+ 
+ package archive
+ 
+diff --git a/vendor/go.podman.io/storage/pkg/archive/archive_unix.go b/vendor/go.podman.io/storage/pkg/archive/archive_unix.go
+index 85aeef9..3a99d5d 100644
+--- a/vendor/go.podman.io/storage/pkg/archive/archive_unix.go
++++ b/vendor/go.podman.io/storage/pkg/archive/archive_unix.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !aix
+ 
+ package archive
+ 
+diff --git b/vendor/go.podman.io/storage/pkg/fileutils/exists_aix.go b/vendor/go.podman.io/storage/pkg/fileutils/exists_aix.go
+new file mode 100644
+index 0000000..edf7063
+--- /dev/null
++++ b/vendor/go.podman.io/storage/pkg/fileutils/exists_aix.go
+@@ -0,0 +1,19 @@
++//go:build aix
++
++package fileutils
++
++import "os"
++
++// Exists checks whether a file or directory exists at the given path.
++// If the path is a symlink, the symlink is followed.
++func Exists(path string) error {
++	_, err := os.Stat(path)
++	return err
++}
++
++// Lexists checks whether a file or directory exists at the given path.
++// If the path is a symlink, the symlink itself is checked.
++func Lexists(path string) error {
++	_, err := os.Lstat(path)
++	return err
++}
+diff --git a/vendor/go.podman.io/storage/pkg/fileutils/exists_unix.go b/vendor/go.podman.io/storage/pkg/fileutils/exists_unix.go
+index 04cfafc..7237dbd 100644
+--- a/vendor/go.podman.io/storage/pkg/fileutils/exists_unix.go
++++ b/vendor/go.podman.io/storage/pkg/fileutils/exists_unix.go
+@@ -1,4 +1,4 @@
+-//go:build !windows && !freebsd
++//go:build !windows && !freebsd && !aix
+ 
+ package fileutils
+ 
+diff --git b/vendor/go.podman.io/storage/pkg/mount/mounter_aix.go b/vendor/go.podman.io/storage/pkg/mount/mounter_aix.go
+new file mode 100644
+index 0000000..582b02f
+--- /dev/null
++++ b/vendor/go.podman.io/storage/pkg/mount/mounter_aix.go
+@@ -0,0 +1,35 @@
++//go:build aix
++
++package mount
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++	"strings"
++)
++
++// mount makes a namefs mount, the AIX counterpart of a bind mount. There is no
++// wrapper for the system call in x/sys/unix, so it runs mount(8).
++func mount(device, target, mType string, _ uintptr, data string) error {
++	switch mType {
++	case "namefs", "bind", "rbind":
++	default:
++		return &mountError{op: "mount", source: device, target: target, data: data, err: fmt.Errorf("file system type %q is not supported on AIX", mType)}
++	}
++	args := []string{"-v", "namefs"}
++	if data != "" {
++		args = append(args, "-o", data)
++	}
++	args = append(args, device, target)
++	if out, err := localeC(exec.Command("/usr/sbin/mount", args...)).CombinedOutput(); err != nil {
++		return &mountError{op: "mount", source: device, target: target, data: data, err: fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))}
++	}
++	return nil
++}
++
++// localeC makes cmd print its messages in the form we look for.
++func localeC(cmd *exec.Cmd) *exec.Cmd {
++	cmd.Env = append(os.Environ(), "LC_ALL=C")
++	return cmd
++}
+diff --git a/vendor/go.podman.io/storage/pkg/mount/mounter_unsupported.go b/vendor/go.podman.io/storage/pkg/mount/mounter_unsupported.go
+index b9dc82d..8c60a4d 100644
+--- a/vendor/go.podman.io/storage/pkg/mount/mounter_unsupported.go
++++ b/vendor/go.podman.io/storage/pkg/mount/mounter_unsupported.go
+@@ -1,4 +1,4 @@
+-//go:build !linux && !(freebsd && cgo)
++//go:build !linux && !(freebsd && cgo) && !aix
+ 
+ package mount
+ 
+diff --git b/vendor/go.podman.io/storage/pkg/mount/unmount_aix.go b/vendor/go.podman.io/storage/pkg/mount/unmount_aix.go
+new file mode 100644
+index 0000000..8e913f5
+--- /dev/null
++++ b/vendor/go.podman.io/storage/pkg/mount/unmount_aix.go
+@@ -0,0 +1,36 @@
++//go:build aix
++
++package mount
++
++import (
++	"fmt"
++	"os/exec"
++	"strings"
++	"time"
++)
++
++// unmount runs umount(8): umount(2) only accepts block devices on AIX, and
++// fails with ENOTBLK for a namefs mount.
++func unmount(target string, _ int) error {
++	var err error
++	for range 20 {
++		var out []byte
++		out, err = localeC(exec.Command("/usr/sbin/umount", target)).CombinedOutput()
++		if err == nil || isNotMounted(string(out)) {
++			// Ignore "not mounted", as on the other platforms.
++			return nil
++		}
++		err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
++		if !strings.Contains(string(out), "busy") {
++			break
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++	return &mountError{op: "umount", target: target, err: err}
++}
++
++// isNotMounted recognizes "0506-347 Cannot find anything to unmount." and, as
++// it is worded in the C locale, "Could not find anything to unmount".
++func isNotMounted(output string) bool {
++	return strings.Contains(output, "0506-347") || strings.Contains(output, "find anything to unmount")
++}
+diff --git a/vendor/go.podman.io/storage/pkg/mount/unmount_unix.go b/vendor/go.podman.io/storage/pkg/mount/unmount_unix.go
+index 331272e..5d17396 100644
+--- a/vendor/go.podman.io/storage/pkg/mount/unmount_unix.go
++++ b/vendor/go.podman.io/storage/pkg/mount/unmount_unix.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !aix
+ 
+ package mount
+ 
+diff --git a/vendor/go.podman.io/storage/pkg/reexec/command_unix.go b/vendor/go.podman.io/storage/pkg/reexec/command_unix.go
+index eefddea..df02a1f 100644
+--- a/vendor/go.podman.io/storage/pkg/reexec/command_unix.go
++++ b/vendor/go.podman.io/storage/pkg/reexec/command_unix.go
+@@ -1,4 +1,4 @@
+-//go:build solaris || darwin
++//go:build solaris || darwin || aix
+ 
+ package reexec
+ 
+diff --git a/vendor/go.podman.io/storage/pkg/reexec/command_unsupported.go b/vendor/go.podman.io/storage/pkg/reexec/command_unsupported.go
+index a78b548..fcfeabd 100644
+--- a/vendor/go.podman.io/storage/pkg/reexec/command_unsupported.go
++++ b/vendor/go.podman.io/storage/pkg/reexec/command_unsupported.go
+@@ -1,4 +1,4 @@
+-//go:build !linux && !windows && !freebsd && !solaris && !darwin
++//go:build !linux && !windows && !freebsd && !solaris && !darwin && !aix
+ 
+ package reexec
+ 
+diff --git b/vendor/go.podman.io/storage/pkg/system/syncfs_aix.go b/vendor/go.podman.io/storage/pkg/system/syncfs_aix.go
+new file mode 100644
+index 0000000..5cad3b7
+--- /dev/null
++++ b/vendor/go.podman.io/storage/pkg/system/syncfs_aix.go
+@@ -0,0 +1,12 @@
++//go:build aix
++
++package system
++
++import "golang.org/x/sys/unix"
++
++// Syncfs synchronizes the filesystem containing the given path.
++// On AIX, unix.Sync() returns no error value, so we call it and return nil.
++func Syncfs(path string) error {
++	unix.Sync()
++	return nil
++}
+diff --git a/vendor/go.podman.io/storage/pkg/system/syncfs_unix.go b/vendor/go.podman.io/storage/pkg/system/syncfs_unix.go
+index d4e5a77..ce9f805 100644
+--- a/vendor/go.podman.io/storage/pkg/system/syncfs_unix.go
++++ b/vendor/go.podman.io/storage/pkg/system/syncfs_unix.go
+@@ -1,4 +1,4 @@
+-//go:build unix && !linux
++//go:build unix && !linux && !aix
+ 
+ package system
+ 
+diff --git b/vendor/go.podman.io/storage/types/options_aix.go b/vendor/go.podman.io/storage/types/options_aix.go
+new file mode 100644
+index 0000000..7e691b1
+--- /dev/null
++++ b/vendor/go.podman.io/storage/types/options_aix.go
+@@ -0,0 +1,10 @@
++//go:build aix
++
++package types
++
++const (
++	// these are default paths for run and graph root for rootful users
++	// for rootless path is constructed via getRootlessStorageOpts
++	defaultRunRoot   string = "/var/run/containers/storage"
++	defaultGraphRoot string = "/var/lib/containers/storage"
++)
