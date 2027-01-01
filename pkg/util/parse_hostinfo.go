@@ -12,13 +12,14 @@ import (
 // compiled on all platforms so that they can be tested on all of them.
 
 var (
-	aixPages  = regexp.MustCompile(`(?m)^\s*(\d+) (memory|free) pages\s*$`)
-	aixPaging = regexp.MustCompile(`(?m)^\s*(\d+)MB\s+(\d+)%\s*$`)
-	elapsed   = regexp.MustCompile(`^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$`)
+	// On other platforms only the test uses these.
+	aixPages  = regexp.MustCompile(`(?m)^\s*(\d+) (memory|free) pages\s*$`) //nolint:unused,nolintlint
+	aixPaging = regexp.MustCompile(`(?m)^\s*(\d+)MB\s+(\d+)%\s*$`)          //nolint:unused,nolintlint
+	elapsed   = regexp.MustCompile(`^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$`)   //nolint:unused,nolintlint
 )
 
 // parseAIXVmstat returns total and free memory in bytes from "vmstat -v".
-func parseAIXVmstat(out string) (total, free int64, err error) {
+func parseAIXVmstat(out string) (total, free int64, err error) { //nolint:unused,nolintlint // on other platforms only the test uses it
 	const pageSize = 4096 // vmstat counts in these, no matter which others are in use
 	total, free = -1, -1
 	for _, m := range aixPages.FindAllStringSubmatch(out, -1) {
@@ -39,7 +40,7 @@ func parseAIXVmstat(out string) (total, free int64, err error) {
 }
 
 // parseAIXLsps returns total and free paging space in bytes from "lsps -s".
-func parseAIXLsps(out string) (total, free int64, err error) {
+func parseAIXLsps(out string) (total, free int64, err error) { //nolint:unused,nolintlint // on other platforms only the test uses it
 	m := aixPaging.FindStringSubmatch(out)
 	if m == nil {
 		return 0, 0, fmt.Errorf("unexpected output of lsps: %q", out)
@@ -57,7 +58,7 @@ func parseAIXLsps(out string) (total, free int64, err error) {
 
 // parseElapsed parses the elapsed time of a process as ps prints it, which is
 // [[days-]hours:]minutes:seconds.
-func parseElapsed(out string) (time.Duration, error) {
+func parseElapsed(out string) (time.Duration, error) { //nolint:unused,nolintlint // on other platforms only the test uses it
 	m := elapsed.FindStringSubmatch(strings.TrimSpace(out))
 	if m == nil {
 		return 0, fmt.Errorf("unexpected elapsed time %q", out)
